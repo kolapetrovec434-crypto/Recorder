@@ -1,0 +1,515 @@
+import { useState, useRef, useEffect, useCallback } from "react";
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const QUALITY_PRESETS = {
+  "2K": { width: 2560, height: 1440, label: "2K", badge: "QHD" },
+  "4K": { width: 3840, height: 2160, label: "4K", badge: "UHD" },
+  "1080p": { width: 1920, height: 1080, label: "1080p", badge: "FHD" },
+  "720p": { width: 1280, height: 720, label: "720p", badge: "HD" },
+};
+
+const FPS_OPTIONS = [24, 30, 60, 120];
+
+const MIME_TYPES = [
+  "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+  "video/webm;codecs=vp9,opus",
+  "video/webm;codecs=vp8,opus",
+  "video/webm",
+  "video/mp4",
+];
+
+function getSupportedMimeType() {
+  return MIME_TYPES.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+}
+
+function formatDuration(ms) {
+  const s = Math.floor(ms / 1000);
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${pad(h)}:${pad(m % 60)}:${pad(s % 60)}` : `${pad(m)}:${pad(s % 60)}`;
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+// ─── Icons ────────────────────────────────────────────────────────────────────
+const Icon = ({ d, size = 20, color = "currentColor", strokeWidth = 1.6 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+    stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round">
+    {Array.isArray(d) ? d.map((p, i) => <path key={i} d={p} />) : <path d={d} />}
+  </svg>
+);
+
+const ICONS = {
+  rec: "M12 2a10 10 0 100 20A10 10 0 0012 2z M12 8a4 4 0 100 8 4 4 0 000-8z",
+  stop: "M8 8h8v8H8z",
+  pause: ["M10 4H6v16h4z", "M18 4h-4v16h4z"],
+  play: "M5 3l14 9-14 9z",
+  flip: "M20 7l-8-5-8 5v10l8 5 8-5V7zM12 22V12M12 2v4",
+  flash: "M13 2L3 14h9l-1 8 10-12h-9l1-8z",
+  settings: "M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z",
+  download: "M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4 M7 10l5 5 5-5 M12 15V3",
+  trash: "M3 6h18 M19 6l-1 14H6L5 6 M8 6V4h8v2",
+  micro: "M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z M19 10v2a7 7 0 01-14 0v-2 M12 19v4 M8 23h8",
+  microOff: "M1 1l22 22 M9 9v3a3 3 0 005.12 2.12M15 9.34V4a3 3 0 00-5.94-.6 M17 16.95A7 7 0 015 12v-2m14 0v2a7 7 0 01-.11 1.23 M12 19v4 M8 23h8",
+  grid: "M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z",
+  timer: "M12 22a10 10 0 100-20 10 10 0 000 20z M12 6v6l4 2",
+  bg: "M12 3H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7 M18.375 2.625a2.121 2.121 0 113 3L12 15l-4 1 1-4z",
+};
+
+// ─── Main Component ───────────────────────────────────────────────────────────
+export default function VideoRecorder() {
+  const videoRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const chunksRef = useRef([]);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const startTimeRef = useRef(null);
+  const wakeLockRef = useRef(null);
+  const bgStartRef = useRef(null);
+
+  const [state, setState] = useState("idle"); // idle | recording | paused | preview
+  const [duration, setDuration] = useState(0);
+  const [fileSize, setFileSize] = useState(0);
+  const [recordings, setRecordings] = useState([]);
+  const [quality, setQuality] = useState("1080p");
+  const [fps, setFps] = useState(30);
+  const [facingMode, setFacingMode] = useState("environment");
+  const [torch, setTorch] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [showGrid, setShowGrid] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [bgMode, setBgMode] = useState(false);
+  const [error, setError] = useState("");
+  const [capabilities, setCapabilities] = useState({});
+  const [actualFps, setActualFps] = useState(null);
+  const [countdown, setCountdown] = useState(null);
+  const [bitrate, setBitrate] = useState(8);
+  const [activeTab, setActiveTab] = useState("camera"); // camera | gallery
+  const [visibilityWarning, setVisibilityWarning] = useState(false);
+
+  // ── Camera init ──────────────────────────────────────────────────────────────
+  const initCamera = useCallback(async (fMode = facingMode, q = quality, f = fps) => {
+    try {
+      setError("");
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+
+      const preset = QUALITY_PRESETS[q];
+      const constraints = {
+        video: {
+          facingMode: { ideal: fMode },
+          width: { ideal: preset.width, max: preset.width },
+          height: { ideal: preset.height, max: preset.height },
+          frameRate: { ideal: f, max: f },
+          aspectRatio: { ideal: 16 / 9 },
+        },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          sampleRate: 48000,
+          channelCount: 2,
+        },
+      };
+
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      streamRef.current = stream;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.muted = true;
+        await videoRef.current.play().catch(() => {});
+      }
+
+      // Read actual capabilities
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        const caps = track.getCapabilities?.() || {};
+        const settings = track.getSettings?.() || {};
+        setCapabilities({ caps, settings });
+        setActualFps(settings.frameRate ? Math.round(settings.frameRate) : null);
+      }
+    } catch (e) {
+      setError(`Камера недоступна: ${e.message}`);
+    }
+  }, [facingMode, quality, fps]);
+
+  useEffect(() => {
+    initCamera();
+    return () => {
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      clearInterval(timerRef.current);
+      wakeLockRef.current?.release?.();
+    };
+  }, []);
+
+  // ── Background / Visibility ──────────────────────────────────────────────────
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden && state === "recording" && !bgMode) {
+        setVisibilityWarning(true);
+      } else {
+        setVisibilityWarning(false);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, [state, bgMode]);
+
+  // ── Wake Lock ────────────────────────────────────────────────────────────────
+  const acquireWakeLock = async () => {
+    try {
+      if ("wakeLock" in navigator) {
+        wakeLockRef.current = await navigator.wakeLock.request("screen");
+      }
+    } catch (_) {}
+  };
+
+  // ── Torch ────────────────────────────────────────────────────────────────────
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: !torch }] });
+      setTorch(!torch);
+    } catch (_) {
+      setError("Спалах не підтримується");
+    }
+  };
+
+  // ── Flip Camera ──────────────────────────────────────────────────────────────
+  const flipCamera = () => {
+    const next = facingMode === "environment" ? "user" : "environment";
+    setFacingMode(next);
+    initCamera(next, quality, fps);
+  };
+
+  // ── Countdown & Record ───────────────────────────────────────────────────────
+  const startCountdown = (cb) => {
+    setCountdown(3);
+    let c = 3;
+    const iv = setInterval(() => {
+      c--;
+      if (c <= 0) {
+        clearInterval(iv);
+        setCountdown(null);
+        cb();
+      } else {
+        setCountdown(c);
+      }
+    }, 1000);
+  };
+
+  const startRecording = async () => {
+    if (!streamRef.current) return;
+    await acquireWakeLock();
+    chunksRef.current = [];
+    setFileSize(0);
+
+    const mimeType = getSupportedMimeType();
+    const videoBps = bitrate * 1_000_000;
+
+    const options = { videoBitsPerSecond: videoBps };
+    if (mimeType) options.mimeType = mimeType;
+
+    try {
+      const mr = new MediaRecorder(streamRef.current, options);
+      mediaRecorderRef.current = mr;
+
+      mr.ondataavailable = (e) => {
+        if (e.data?.size > 0) {
+          chunksRef.current.push(e.data);
+          setFileSize((prev) => prev + e.data.size);
+        }
+      };
+
+      mr.onstop = () => {
+        const blob = new Blob(chunksRef.current, { type: mimeType || "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const dur = Date.now() - startTimeRef.current;
+        setRecordings((prev) => [
+          { id: Date.now(), url, blob, duration: dur, size: blob.size, quality, fps },
+          ...prev,
+        ]);
+        setState("idle");
+        clearInterval(timerRef.current);
+        setDuration(0);
+        wakeLockRef.current?.release?.();
+      };
+
+      mr.start(500); // collect every 500ms for background safety
+      startTimeRef.current = Date.now();
+      setState("recording");
+
+      timerRef.current = setInterval(() => {
+        setDuration(Date.now() - startTimeRef.current);
+      }, 200);
+    } catch (e) {
+      setError(`Помилка запису: ${e.message}`);
+    }
+  };
+
+  const handleRecord = () => {
+    if (state === "idle") {
+      startCountdown(startRecording);
+    } else if (state === "recording") {
+      pauseRecording();
+    } else if (state === "paused") {
+      resumeRecording();
+    }
+  };
+
+  const stopRecording = () => {
+    mediaRecorderRef.current?.stop();
+    clearInterval(timerRef.current);
+  };
+
+  const pauseRecording = () => {
+    if (mediaRecorderRef.current?.state === "recording") {
+      mediaRecorderRef.current.pause();
+      clearInterval(timerRef.current);
+      setState("paused");
+    }
+  };
+
+  const resumeRecording = () => {
+    if (mediaRecorderRef.current?.state === "paused") {
+      mediaRecorderRef.current.resume();
+      startTimeRef.current = Date.now() - duration;
+      timerRef.current = setInterval(() => {
+        setDuration(Date.now() - startTimeRef.current);
+      }, 200);
+      setState("recording");
+    }
+  };
+
+  // ── Mute ─────────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+  }, [muted]);
+
+  // ── Quality/FPS change ───────────────────────────────────────────────────────
+  const applySettings = (q, f) => {
+    setQuality(q);
+    setFps(f);
+    setShowSettings(false);
+    if (state === "idle") initCamera(facingMode, q, f);
+  };
+
+  // ── Download / Delete ────────────────────────────────────────────────────────
+  const downloadRecording = (rec) => {
+    const ext = rec.blob.type.includes("mp4") ? "mp4" : "webm";
+    const a = document.createElement("a");
+    a.href = rec.url;
+    a.download = `video_${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.${ext}`;
+    a.click();
+  };
+
+  const deleteRecording = (id) => {
+    setRecordings((prev) => {
+      const rec = prev.find((r) => r.id === id);
+      if (rec) URL.revokeObjectURL(rec.url);
+      return prev.filter((r) => r.id !== id);
+    });
+  };
+
+  const isRecording = state === "recording";
+  const isPaused = state === "paused";
+  const isActive = isRecording || isPaused;
+
+  // ─── Render ──────────────────────────────────────────────────────────────────
+  return (
+    <div style={styles.root}>
+      {/* Header */}
+      <div style={styles.header}>
+        <div style={styles.headerLeft}>
+          <div style={styles.logo}>
+            <div style={styles.logoDot} />
+            <span style={styles.logoText}>VIDCAP</span>
+          </div>
+        </div>
+        <div style={styles.tabs}>
+          {["camera", "gallery"].map((t) => (
+            <button key={t} onClick={() => setActiveTab(t)}
+              style={{ ...styles.tab, ...(activeTab === t ? styles.tabActive : {}) }}>
+              {t === "camera" ? "Камера" : `Галерея${recordings.length ? ` (${recordings.length})` : ""}`}
+            </button>
+          ))}
+        </div>
+        <button onClick={() => setShowSettings(!showSettings)} style={styles.iconBtn}>
+          <Icon d={ICONS.settings} size={20} />
+        </button>
+      </div>
+
+      {/* Settings Panel */}
+      {showSettings && (
+        <div style={styles.settingsPanel}>
+          <div style={styles.settingsSection}>
+            <div style={styles.settingsLabel}>ЯКІСТЬ</div>
+            <div style={styles.optionRow}>
+              {Object.entries(QUALITY_PRESETS).map(([k, v]) => (
+                <button key={k} onClick={() => applySettings(k, fps)}
+                  style={{ ...styles.optionBtn, ...(quality === k ? styles.optionBtnActive : {}) }}>
+                  <span style={styles.optionMain}>{v.label}</span>
+                  <span style={styles.optionSub}>{v.badge}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={styles.settingsSection}>
+            <div style={styles.settingsLabel}>ЧАСТОТА КАДРІВ</div>
+            <div style={styles.optionRow}>
+              {FPS_OPTIONS.map((f) => (
+                <button key={f} onClick={() => applySettings(quality, f)}
+                  style={{ ...styles.optionBtn, ...(fps === f ? styles.optionBtnActive : {}) }}>
+                  <span style={styles.optionMain}>{f}</span>
+                  <span style={styles.optionSub}>fps</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={styles.settingsSection}>
+            <div style={styles.settingsLabel}>БІТРЕЙТ: {bitrate} Мбіт/с</div>
+            <input type="range" min={2} max={80} step={2} value={bitrate}
+              onChange={(e) => setBitrate(+e.target.value)} style={styles.slider} />
+            <div style={styles.sliderLabels}>
+              <span>2</span><span>Якість відео</span><span>80</span>
+            </div>
+          </div>
+          <div style={styles.settingsSection}>
+            <div style={styles.settingsLabel}>ФОНОВИЙ РЕЖИМ</div>
+            <div style={styles.toggleRow}>
+              <span style={styles.toggleDesc}>
+                Продовжувати запис коли додаток згорнуто<br />
+                <span style={{ color: "#f97316", fontSize: 11 }}>
+                  * Підтримка залежить від браузера та ОС
+                </span>
+              </span>
+              <button onClick={() => setBgMode(!bgMode)}
+                style={{ ...styles.toggle, ...(bgMode ? styles.toggleOn : {}) }}>
+                <div style={{ ...styles.toggleThumb, ...(bgMode ? styles.toggleThumbOn : {}) }} />
+              </button>
+            </div>
+          </div>
+          {capabilities?.settings && (
+            <div style={styles.capsInfo}>
+              <div style={styles.settingsLabel}>МОЖЛИВОСТІ ПРИСТРОЮ</div>
+              <div style={styles.capsGrid}>
+                {capabilities.settings.width && (
+                  <div style={styles.capItem}>
+                    <span style={styles.capLabel}>Роздільність</span>
+                    <span style={styles.capValue}>{capabilities.settings.width}×{capabilities.settings.height}</span>
+                  </div>
+                )}
+                {capabilities.settings.frameRate && (
+                  <div style={styles.capItem}>
+                    <span style={styles.capLabel}>FPS (факт.)</span>
+                    <span style={styles.capValue}>{Math.round(capabilities.settings.frameRate)}</span>
+                  </div>
+                )}
+                {capabilities.caps?.torch !== undefined && (
+                  <div style={styles.capItem}>
+                    <span style={styles.capLabel}>Спалах</span>
+                    <span style={styles.capValue}>{capabilities.caps.torch ? "✓" : "✗"}</span>
+                  </div>
+                )}
+                <div style={styles.capItem}>
+                  <span style={styles.capLabel}>Формат</span>
+                  <span style={styles.capValue}>{getSupportedMimeType().split(";")[0].split("/")[1] || "webm"}</span>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Camera Tab */}
+      {activeTab === "camera" && (
+        <div style={styles.cameraContainer}>
+          {/* Viewfinder */}
+          <div style={styles.viewfinder}>
+            <video ref={videoRef} style={styles.video} playsInline autoPlay muted />
+
+            {/* Grid overlay */}
+            {showGrid && (
+              <div style={styles.gridOverlay}>
+                {[1, 2].map((i) => (
+                  <div key={`v${i}`} style={{ ...styles.gridLine, ...styles.gridV, left: `${i * 33.33}%` }} />
+                ))}
+                {[1, 2].map((i) => (
+                  <div key={`h${i}`} style={{ ...styles.gridLine, ...styles.gridH, top: `${i * 33.33}%` }} />
+                ))}
+              </div>
+            )}
+
+            {/* Countdown */}
+            {countdown !== null && (
+              <div style={styles.countdownOverlay}>
+                <div style={styles.countdownNumber}>{countdown}</div>
+              </div>
+            )}
+
+            {/* Recording indicator */}
+            {isRecording && (
+              <div style={styles.recIndicator}>
+                <div style={styles.recDot} />
+                <span style={styles.recText}>REC</span>
+              </div>
+            )}
+            {isPaused && (
+              <div style={styles.recIndicator}>
+                <div style={{ ...styles.recDot, background: "#f97316", animation: "none" }} />
+                <span style={styles.recText}>PAUSE</span>
+              </div>
+            )}
+
+            {/* Stats overlay */}
+            <div style={styles.statsOverlay}>
+              <span style={styles.statBadge}>{quality}</span>
+              <span style={styles.statBadge}>{actualFps ?? fps}fps</span>
+              {bgMode && <span style={{ ...styles.statBadge, background: "rgba(99,102,241,0.85)" }}>BG</span>}
+            </div>
+
+            {/* Duration */}
+            {isActive && (
+              <div style={styles.durationOverlay}>
+                <span style={styles.durationText}>{formatDuration(duration)}</span>
+                <span style={styles.sizeText}>{formatBytes(fileSize)}</span>
+              </div>
+            )}
+
+            {/* Background warning */}
+            {visibilityWarning && (
+              <div style={styles.bgWarning}>
+                ⚠ Увімкніть фоновий режим щоб продовжити запис у фоні
+              </div>
+            )}
+
+            {/* Error */}
+            {error && <div style={styles.errorBanner}>{error}</div>}
+          </div>
+
+          {/* Side controls */}
+          <div style={styles.sideControls}>
+            <button onClick={flipCamera} disabled={isActive} style={styles.sideBtn} title="Перевернути">
+              <Icon d={ICONS.flip} size={22} />
+            </button>
+            <button onClick={toggleTorch} style={{ ...styles.sideBtn, ...(torch ? styles.sideBtnActive : {}) }} title="Спалах">
+              <Icon d={ICONS.flash} size={22} />
+            </button>
+            <button onClick={() => setMuted(!muted)} style={{ ...styles.sideBtn, ...(muted ? styles.sideBtnActive : {}) }} title="Мікрофон">
+              <Icon d={muted ? ICONS.microOff : ICONS.micro} size={22} />
+            </button>
+            <button onClick={() => setShowGrid(!showGrid)} style={{ ...styles.sideBtn, ...(showGrid ? styles.sideBtnActive : {}) }} title="Сітка">
+              <Icon d={ICONS.grid} size={22} />
+            </button>
+          </div>
+
+          {/* Bottom controls */}
+          <div style={styles.bottomControls}>
+   
